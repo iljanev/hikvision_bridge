@@ -967,6 +967,320 @@ class Timeline {
   }
 }
 
+/* ------------------------------------------------------------------ debug log */
+
+// DEBUG LOG AND STATS, off by default; nothing below runs or is built while it is off.
+//
+// Switch it with the page address (the setting is kept in this browser's local storage):
+//   ...?hbdebug=1   on, also after navigating away or reloading without the switch
+//   ...?hbdebug=0   off (the "Off" button on the stats does the same)
+//
+// While on:
+// - the stats on the picture show the player, session, video, buffers, timestamp breaks, the
+//   end-stall and stuck checks, decode-error skips, hls.js, clip and the last log lines, live.
+//   Buttons: copy, share or save the log, mark a moment, clear, hide the stats, turn debug off.
+// - what happens to a recording goes to an in-memory log (the last 6000 lines): video events,
+//   hls.js events, warnings and errors, sessions with the recordings and events they cover,
+//   codecs, segment sizes and time stamps, seeks and previous/next jumps, timestamp breaks and
+//   gap hops, the end-stall check, decode-error stops and what was done about them, clip
+//   changes, events marked read. A recording playing normally adds a line every 10 s; one every
+//   second only while it loads, does not move, seeks or is within 10 s of its end. Live view is
+//   not logged (except errors).
+//
+// Nothing goes to the browser console unless hbDebug.echo = true. In a desktop console,
+// hbDebug.dump(), hbDebug.save() and hbDebug.clear() do what the buttons do. Times in the stats
+// and in the first column of the log are the local time of this browser.
+const HB_ON = (() => {
+  try {
+    const wanted = new URLSearchParams(window.location.search).get("hbdebug") ?? new URLSearchParams(window.location.hash.replace(/^#/, "")).get("hbdebug");
+    if (wanted === "1" || wanted === "on" || wanted === "true") window.localStorage.setItem("hikvision_bridge_debug", "1");
+    else if (wanted === "0" || wanted === "off" || wanted === "false") window.localStorage.removeItem("hikvision_bridge_debug");
+    return window.localStorage.getItem("hikvision_bridge_debug") === "1";
+  } catch (_err) {
+    return false; // storage blocked: debug stays off
+  }
+})();
+const hbLines = [];
+let hbVideo = null; // the video element, for the Mark button
+
+// Local time with milliseconds.
+function hbLocal(value = Date.now()) {
+  const d = new Date(value);
+  const p = (n, w = 2) => String(n).padStart(w, "0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
+}
+
+function dbg(tag, data) {
+  if (!HB_ON) return;
+  let text = "";
+  try {
+    text = data === undefined ? "" : JSON.stringify(data);
+  } catch (_err) {
+    text = String(data);
+  }
+  const line = `${hbLocal()} ${tag} ${text}`;
+  hbLines.push(line);
+  if (hbLines.length > 6000) hbLines.shift();
+  if (window.hbDebug?.echo) console.info("[hb]", line);
+}
+
+function hbRanges(ranges) {
+  const out = [];
+  for (let i = 0; i < ranges.length; i += 1) out.push(`${ranges.start(i).toFixed(2)}-${ranges.end(i).toFixed(2)}`);
+  return out.join(" ");
+}
+
+// The state of the video element at one moment.
+function hbSnap(video) {
+  return {
+    ct: Number(video.currentTime.toFixed(2)),
+    rs: video.readyState,
+    ns: video.networkState,
+    paused: video.paused,
+    seeking: video.seeking,
+    ended: video.ended,
+    rate: video.playbackRate,
+    buffered: hbRanges(video.buffered),
+    seekable: hbRanges(video.seekable),
+    err: video.error ? `${video.error.code} ${video.error.message || ""}` : null,
+  };
+}
+
+// The useful part of an hls.js event: segment numbers, times, sizes, codecs, errors.
+function hbSummary(data) {
+  const out = {};
+  if (!data || typeof data !== "object") return out;
+  if (data.frag) {
+    const frag = data.frag;
+    out.sn = frag.sn;
+    out.type = frag.type;
+    if (typeof frag.start === "number") out.start = Number(frag.start.toFixed(3));
+    if (typeof frag.duration === "number") out.dur = Number(frag.duration.toFixed(3));
+    if (typeof frag.relurl === "string") out.url = frag.relurl.slice(-40);
+    if (frag.cc !== undefined) out.cc = frag.cc;
+    if (typeof frag.startPTS === "number") out.pts = `${frag.startPTS.toFixed(3)}-${typeof frag.endPTS === "number" ? frag.endPTS.toFixed(3) : "?"}`;
+    if (typeof frag.startDTS === "number") out.dts = `${frag.startDTS.toFixed(3)}-${typeof frag.endDTS === "number" ? frag.endDTS.toFixed(3) : "?"}`;
+  }
+  const bytes = data.payload?.byteLength ?? data.frag?.stats?.total;
+  if (bytes) out.bytes = bytes;
+  if (typeof data.type === "string" && out.type === undefined) out.type = data.type;
+  if (data.video?.codec || data.audio?.codec) out.codecs = { video: data.video?.codec, audio: data.audio?.codec };
+  if (data.tracks && typeof data.tracks === "object") {
+    out.tracks = Object.fromEntries(
+      Object.entries(data.tracks).map(([kind, track]) => [kind, `${track?.container || ""} ${track?.codec || ""} ${track?.metadata?.width ? `${track.metadata.width}x${track.metadata.height}` : ""}`.trim()]),
+    );
+  }
+  if (data.details && typeof data.details === "object") {
+    out.total = data.details.totalduration;
+    out.frags = data.details.fragments?.length;
+    out.live = data.details.live;
+    out.endSN = data.details.endSN;
+    if (data.details.live === false && data.details.fragments) {
+      out.list = data.details.fragments
+        .slice(0, 80)
+        .map((f) => `${f.sn}:${Number(f.start).toFixed(1)}+${Number(f.duration).toFixed(1)}/c${f.cc}`)
+        .join(" ");
+    }
+  } else if (typeof data.details === "string") {
+    out.details = data.details;
+  }
+  if (data.fatal !== undefined) out.fatal = data.fatal;
+  if (data.reason) out.reason = String(data.reason).slice(0, 160);
+  if (data.error?.message) out.error = String(data.error.message).slice(0, 160);
+  if (data.timeRanges) {
+    out.ranges = {};
+    for (const [kind, ranges] of Object.entries(data.timeRanges)) out.ranges[kind] = hbRanges(ranges);
+  }
+  return out;
+}
+
+// Copying works on plain http (a Home Assistant on the local network), where the clipboard API is
+// not available, through a hidden text field.
+function hbCopy(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    return navigator.clipboard.writeText(text).then(() => true, () => hbCopyOld(text));
+  }
+  return Promise.resolve(hbCopyOld(text));
+}
+function hbCopyOld(text) {
+  const field = document.createElement("textarea");
+  field.value = text;
+  field.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0";
+  document.body.appendChild(field);
+  field.focus();
+  field.select();
+  let done = false;
+  try {
+    done = document.execCommand("copy");
+  } catch (_err) {
+    done = false;
+  }
+  field.remove();
+  return done;
+}
+function hbFile() {
+  const name = `hikvision-bridge-debug-${new Date().toISOString().replace(/[:.]/g, "-")}.txt`;
+  return new File([hbLines.join("\n")], name, { type: "text/plain" });
+}
+function hbSave() {
+  const file = hbFile();
+  const url = URL.createObjectURL(file);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = file.name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+// The stats over the picture and their buttons, redrawn from the panel's frame loop.
+function hbHud(panel) {
+  const stage = panel.root.querySelector(".stage");
+  const el = document.createElement("div");
+  el.style.cssText = "position:absolute;left:4px;top:4px;right:4px;z-index:50;pointer-events:none;font:11px/1.25 ui-monospace,Menlo,Consolas,monospace;color:#fff;";
+  const text = document.createElement("pre");
+  text.style.cssText = "margin:0;padding:5px 6px;background:rgba(0,0,0,.68);border-radius:6px;white-space:pre-wrap;word-break:break-all;max-height:70%;overflow:hidden;";
+  const bar = document.createElement("div");
+  bar.style.cssText = "display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin-top:4px;pointer-events:auto;";
+  const note = document.createElement("span");
+  note.style.cssText = "padding:2px 6px;border-radius:6px;background:rgba(0,0,0,.68);color:#8f8;font:12px sans-serif;";
+  note.hidden = true;
+  const say = (message) => {
+    note.textContent = message;
+    note.hidden = false;
+    clearTimeout(say.timer);
+    say.timer = setTimeout(() => (note.hidden = true), 4000);
+  };
+  let compact = false;
+  let last = 0;
+  const add = (label, action) => {
+    const button = document.createElement("button");
+    button.textContent = label;
+    button.style.cssText = "padding:6px 9px;border:0;border-radius:6px;font:12px sans-serif;color:#fff;background:rgba(30,136,229,.92);";
+    button.addEventListener("click", action);
+    bar.appendChild(button);
+    return button;
+  };
+  add("Copy log", async () => say((await hbCopy(hbLines.join("\n"))) ? `Copied ${hbLines.length} lines` : "Copy failed: use Save or Share"));
+  add("Share", async () => {
+    const file = hbFile();
+    try {
+      if (navigator.canShare?.({ files: [file] })) await navigator.share({ files: [file], title: "hikvision-bridge debug log" });
+      else if (navigator.share) await navigator.share({ text: hbLines.join("\n"), title: "hikvision-bridge debug log" });
+      else say("Sharing is not available: use Copy or Save");
+    } catch (_err) {
+      /* cancelled */
+    }
+  });
+  add("Save", () => {
+    hbSave();
+    say("Saved");
+  });
+  add("Mark stall", () => {
+    dbg("MARK stalled", hbVideo ? hbSnap(hbVideo) : null);
+    say("Marked in the log");
+  });
+  add("Clear", () => {
+    hbLines.length = 0;
+    say("Log cleared");
+  });
+  const toggle = add("Hide stats", () => {
+    compact = !compact;
+    toggle.textContent = compact ? "Show stats" : "Hide stats";
+    text.style.display = compact ? "none" : "";
+    if (!compact) last = 0;
+  });
+  add("Off", () => {
+    try {
+      window.localStorage.removeItem("hikvision_bridge_debug");
+    } catch (_err) {
+      /* ignore */
+    }
+    window.location.reload();
+  });
+  bar.appendChild(note);
+  el.append(text, bar);
+  // Touches on the buttons must not move the timeline or the picture below them.
+  for (const type of ["pointerdown", "pointermove", "pointerup", "touchstart", "touchmove", "wheel", "dblclick"]) {
+    bar.addEventListener(type, (e) => e.stopPropagation(), { passive: true });
+  }
+  stage.appendChild(el);
+
+  const update = () => {
+    if (compact) return;
+    const now = performance.now();
+    if (now - last < 250) return;
+    last = now;
+    try {
+      const v = panel.video;
+      const p = panel.player;
+      const sess = p.session;
+      const cam = panel.camera;
+      const q = v.getVideoPlaybackQuality?.();
+      const T = (ms) => (ms == null ? "-" : hbLocal(ms));
+      const pos = sess ? p.position : null;
+      const st = p._hbStats || {};
+      let ahead = null;
+      for (let i = 0; i < v.buffered.length; i += 1) {
+        if (v.currentTime >= v.buffered.start(i) - 0.05 && v.currentTime <= v.buffered.end(i) + 0.05) ahead = v.buffered.end(i) - v.currentTime;
+      }
+      const lines = [];
+      lines.push(`${cam ? `${cam.name || ""} ${String(cam.entry_id).slice(0, 6)}/${cam.channel_id}` : "no camera"} | ${panel.mode} | view ${panel.view} | src ${panel.source || "-"}`);
+      lines.push(`level ${p.level || "-"} | quality ${p.quality} | speed ${p.speed}x | codec ${cam?.codec || "-"}${p.starting != null ? ` | STARTING #${p.starting}` : ""}`);
+      if (sess) {
+        lines.push(`session ${String(sess.session_id).slice(0, 8)}  ${T(sess.start)} -> ${T(sess.end)}  (${Math.round((sess.end - sess.start) / 1000)}s)`);
+        lines.push(`position ${T(pos)}  left ${pos != null ? ((sess.end - pos) / 1000).toFixed(1) : "-"}s | ct ${v.currentTime.toFixed(2)} | base ${p.base != null ? p.base.toFixed(2) : "-"}`);
+      } else {
+        lines.push("session none");
+      }
+      lines.push(`video rs${v.readyState} ns${v.networkState} ${v.paused ? "PAUSED" : "playing"}${v.seeking ? " SEEKING" : ""}${v.ended ? " ENDED" : ""} | ${v.videoWidth}x${v.videoHeight} | dropped ${q?.droppedVideoFrames ?? "-"}/${q?.totalVideoFrames ?? "-"}${v.error ? ` | ERROR ${v.error.code}` : ""}`);
+      lines.push(`buffered ${hbRanges(v.buffered) || "-"} | ahead ${ahead != null ? ahead.toFixed(1) : "-"}s`);
+      lines.push(`seekable ${hbRanges(v.seekable) || "-"}`);
+      const breaks = p._breaks || [];
+      lines.push(`breaks ${breaks.length}${breaks.length ? `: ${breaks.map((b) => `${b.from.toFixed(1)}>${b.to.toFixed(1)} (+${b.gap.toFixed(0)}s)`).join(", ")}` : ""}`);
+      lines.push(
+        `end stall ${p._stall ? `${((now - p._stall.since) / 1000).toFixed(1)}s at ct ${p._stall.ct.toFixed(2)}${p._stall.logged ? " NEAR END" : ""}` : "none"} | fires after ${STALL_WAIT / 1000}s, within ${STALL_NEAR_END / 1000}s of the end | recent waits ${p.stalls.length}`,
+      );
+      lines.push(
+        `stuck ${p._stuck ? `${((now - p._stuck.since) / 1000).toFixed(1)}s at ct ${p._stuck.ct.toFixed(2)}` : "none"} | fires after ${DECODE_STUCK_WAIT / 1000}s with ${DECODE_STUCK_AHEAD}s+ ahead | skips ${panel._decodeFail ? `step ${panel._decodeFail.level + 1}/${DECODE_SKIPS.length}, restarted at ${T(panel._decodeFail.target)}` : "none"}${panel._decodeGaveUp ? " | GAVE UP on a recording" : ""}`,
+      );
+      lines.push(
+        `hls ${p.hls ? `lvl ${p.hls.currentLevel}/${p.hls.levels?.length ?? "-"} bw ${p.hls.bandwidthEstimate ? `${(p.hls.bandwidthEstimate / 1e6).toFixed(1)}Mbps` : "-"}` : "none"} | frags ${st.frags ?? 0} appended ${st.appended ?? 0} | warn ${st.warns ?? 0} err ${st.errors ?? 0}`,
+      );
+      lines.push(`last frag ${st.last ? `sn ${st.last.sn} ${st.last.start}+${st.last.dur} cc${st.last.cc} ${st.last.bytes ? `${Math.round(st.last.bytes / 1024)}kB` : ""}` : "-"} | last err ${st.lastErr || "-"}`);
+      const c = panel._clip;
+      if (c) {
+        const inside = panel.data.events.filter((ev) => ev.start < c.end && ev.end >= c.start);
+        lines.push(`clip ${T(c.start)} - ${T(c.end)} ${c.kind || ""} ${Math.round((c.end - c.start) / 1000)}s | events ${inside.length} unread ${inside.filter((ev) => !ev.read).length}`);
+      } else {
+        lines.push("clip none");
+      }
+      lines.push(`clips ${panel._clips.length} active #${panel._activeClip} | freeze ${p._freezeCanvas?.isConnected ? "ON" : "off"} | target ${panel._target ? T(panel._target.time) : "-"}`);
+      lines.push(`log ${hbLines.length} lines:`);
+      for (const line of hbLines.slice(-5)) lines.push(` ${line.slice(0, 110)}`);
+      text.textContent = lines.join("\n");
+    } catch (err) {
+      text.textContent = `stats failed: ${err}`;
+    }
+  };
+  return { update };
+}
+
+if (HB_ON) {
+  window.hbDebug = {
+    lines: hbLines,
+    echo: false,
+    clear: () => (hbLines.length = 0),
+    dump() {
+      const text = hbLines.join("\n");
+      hbCopy(text);
+      console.log(text);
+      return text;
+    },
+    save: hbSave,
+  };
+  dbg("debug on", { ua: navigator.userAgent, tzMinutesEastOfUtc: -new Date().getTimezoneOffset(), off: "load the page with ?hbdebug=0 or use the Off button" });
+}
+
 /* -------------------------------------------------------------------- player */
 
 /*
@@ -995,6 +1309,16 @@ class Player {
     });
     this.starting = null; // token of the playback start still running
     this.video.addEventListener("ended", () => this.host.onEnded());
+    if (HB_ON) {
+      hbVideo = this.video;
+      this._hbStats = { frags: 0, appended: 0, warns: 0, errors: 0, last: null, lastErr: null };
+      for (const name of ["loadstart", "loadedmetadata", "canplay", "playing", "pause", "play", "seeking", "seeked", "waiting", "stalled", "ended", "error", "emptied", "abort", "resize"]) {
+        this.video.addEventListener(name, () => {
+          if (this.mode === "live" && name !== "error") return;
+          dbg(`video:${name}`, name === "resize" ? { w: this.video.videoWidth, h: this.video.videoHeight, ct: Number(this.video.currentTime.toFixed(2)) } : hbSnap(this.video));
+        });
+      }
+    }
     // The picture kept from the last clip goes once the new one shows its first frame.
     this.video.addEventListener("playing", () => {
       this._shownKey = this._key();
@@ -1018,12 +1342,40 @@ class Player {
     return this.camera ? `${this.mode}:${this.camera.entry_id}:${this.camera.channel_id}` : null;
   }
 
+  // Debug log: called from the panel's own refresh. Logs a recording only when it matters: a
+  // line every 10 s while it plays normally, every second while it loads, does not move, seeks
+  // or is within 10 s of its end. Nothing while paused or in live view.
+  hbTick(position) {
+    if (!this.session || this.mode !== "playback" || position == null) return;
+    const video = this.video;
+    const now = performance.now();
+    const moved = this._hbCt !== video.currentTime;
+    this._hbCt = video.currentTime;
+    if (video.paused && !video.seeking) return;
+    const left = Math.round(this.session.end - position);
+    const busy = video.readyState < 3 || !moved || video.seeking || this.starting != null || left < 10000;
+    if (now - (this._hbAt || 0) < (busy ? 1000 : 10000)) return;
+    this._hbAt = now;
+    dbg("tick", {
+      ...hbSnap(video),
+      pos: hbLocal(position),
+      left,
+      base: this.base,
+      moved,
+      stalledFor: this._stall ? Math.round(now - this._stall.since) : null,
+      stuckFor: this._stuck ? Math.round(now - this._stuck.since) : null,
+      breaks: (this._breaks || []).length,
+      starting: this.starting,
+    });
+  }
+
   // The video reports an error (Chrome: "video decode error"). The element stays dead until it is
   // loaded again: the panel starts the recording again beyond the damaged part (onDecodeError).
   _mediaError() {
     const error = this.video.error;
     // Code 1 is a load that was cancelled on purpose.
     if (!error || error.code === 1 || this.mode !== "playback" || !this.session || this.starting != null) return;
+    HB_ON && dbg("video error", hbSnap(this.video));
     this.host.onDecodeError?.(error);
   }
 
@@ -1069,6 +1421,7 @@ class Player {
       canvas.style.transform = video.style.transform;
       canvas.style.transformOrigin = getComputedStyle(video).transformOrigin;
       video.after(canvas);
+      HB_ON && dbg("freeze", { w: canvas.width, h: canvas.height });
       clearTimeout(this._freezeTimer);
       // Never longer than a start can take: a picture that does not start must not keep the old one.
       this._freezeTimer = setTimeout(() => this._unfreeze(), 10e3);
@@ -1078,6 +1431,7 @@ class Player {
   }
 
   _unfreeze() {
+    if (HB_ON && this._freezeCanvas?.isConnected) dbg("unfreeze");
     clearTimeout(this._freezeTimer);
     this._freezeCanvas?.remove();
   }
@@ -1096,6 +1450,22 @@ class Player {
         video.src = url;
       } else {
         this.hls = new Hls({
+          debug: HB_ON
+            ? {
+                trace: () => {},
+                debug: () => {},
+                log: () => {},
+                info: () => {},
+                warn: (...a) => {
+                  if (this._hbStats) this._hbStats.warns += 1;
+                  dbg("hls.warn", a.map(String).join(" ").slice(0, 300));
+                },
+                error: (...a) => {
+                  if (this._hbStats) this._hbStats.errors += 1;
+                  dbg("hls.error", a.map(String).join(" ").slice(0, 300));
+                },
+              }
+            : false,
           lowLatencyMode: this.mode === "live",
           // A recording plays from its first segment. Its playlist is still being written
           // while it plays, which hls.js takes for a live stream: it would start a few
@@ -1123,6 +1493,42 @@ class Player {
             else this.host.showError("playback_failed");
           }
         });
+        if (HB_ON) {
+          this._hbStats = { frags: 0, appended: 0, warns: 0, errors: 0, last: null, lastErr: null };
+          for (const [name, event] of Object.entries({
+            MANIFEST_PARSED: Hls.Events.MANIFEST_PARSED,
+            LEVEL_LOADED: Hls.Events.LEVEL_LOADED,
+            BUFFER_CODECS: Hls.Events.BUFFER_CODECS,
+            FRAG_PARSING_INIT_SEGMENT: Hls.Events.FRAG_PARSING_INIT_SEGMENT,
+            INIT_PTS_FOUND: Hls.Events.INIT_PTS_FOUND,
+            FRAG_LOADED: Hls.Events.FRAG_LOADED,
+            FRAG_PARSED: Hls.Events.FRAG_PARSED,
+            FRAG_BUFFERED: Hls.Events.FRAG_BUFFERED,
+            BUFFER_APPENDED: Hls.Events.BUFFER_APPENDED,
+            BUFFER_EOS: Hls.Events.BUFFER_EOS,
+            BUFFER_FLUSHED: Hls.Events.BUFFER_FLUSHED,
+            ERROR: Hls.Events.ERROR,
+          })) {
+            if (!event) continue;
+            this.hls.on(event, (_e, data) => {
+              const stats = this._hbStats;
+              const summary = hbSummary(data);
+              if (stats) {
+                if (name === "FRAG_LOADED") {
+                  stats.frags += 1;
+                  stats.last = { sn: summary.sn, start: summary.start, dur: summary.dur, cc: summary.cc, bytes: summary.bytes };
+                } else if (name === "BUFFER_APPENDED") stats.appended += 1;
+                else if (name === "ERROR") {
+                  stats.errors += 1;
+                  stats.lastErr = `${summary.details || summary.type || "?"}${summary.fatal ? " FATAL" : ""}`;
+                }
+              }
+              if (name !== "ERROR" && this.mode !== "playback") return;
+              dbg(`hls:${name}`, { token, ...summary });
+            });
+          }
+          if (this.mode === "playback") dbg("hls attach", { url: String(url).slice(-60), token, speed: this.speed });
+        }
         this.hls.loadSource(url);
         this.hls.attachMedia(video);
       }
@@ -1437,6 +1843,7 @@ class Player {
     this.host.clearError();
     this.starting = token;
     const previous = this.session;
+    HB_ON && dbg("play request", { token, time: new Date(time).toISOString(), level, resumeAt: resumeAt != null ? new Date(resumeAt).toISOString() : null, replace: previous?.session_id || null });
     try {
       const session = await this.host.hass.callWS({
         type: `${DOMAIN}/playback/start`,
@@ -1454,6 +1861,20 @@ class Player {
       this.session = { ...session, start: new Date(session.start).getTime(), end: new Date(session.end).getTime() };
       this._breaks = [];
       this._stall = null;
+      if (HB_ON) {
+        const from = new Date(session.start).getTime();
+        const to = new Date(session.end).getTime();
+        const data = this.host.data || {};
+        dbg("session", {
+          token,
+          id: session.session_id,
+          start: new Date(session.start).toISOString(),
+          end: new Date(session.end).toISOString(),
+          keys: Object.keys(session),
+          recordings: (data.recordings || []).filter((r) => r.start < to && r.end > from).map((r) => `${hbLocal(r.start)}-${hbLocal(r.end)} ${r.kind}`),
+          events: (data.events || []).filter((ev) => ev.start < to && ev.end > from).map((ev) => `${hbLocal(ev.start)}-${hbLocal(ev.end)} ${ev.kind}${ev.read ? "" : " unread"}`),
+        });
+      }
       this.level = level;
       this.base = null;
       clearInterval(this._keepAlive);
@@ -1475,6 +1896,7 @@ class Player {
       if (previous && this.session === previous) this.session = null;
       // Replaced by a newer start for the camera from elsewhere (another viewer).
       const code = err.code === "playback_replaced" ? "playback_busy" : err.code;
+      HB_ON && dbg("play error", { token, code: err.code, message: String(err.message || err).slice(0, 200) });
       this.host.showError(code || "playback_failed");
     } finally {
       if (this.starting === token) this.starting = null;
@@ -1513,7 +1935,10 @@ class Player {
       const known = this._breaks.find((b) => Math.abs(b.to - buffered.start(i)) < 1);
       // The part before the break may still grow: the gap is measured from where it ends.
       if (known) Object.assign(known, { from: buffered.end(i - 1), gap });
-      else this._breaks.push({ from: buffered.end(i - 1), to: buffered.start(i), gap });
+      else {
+        this._breaks.push({ from: buffered.end(i - 1), to: buffered.start(i), gap });
+        HB_ON && dbg("timestamp break", { from: buffered.end(i - 1), to: buffered.start(i), gap, buffered: hbRanges(buffered), ct: this.video.currentTime });
+      }
     }
     return this._breaks.sort((a, b) => a.to - b.to);
   }
@@ -1526,6 +1951,7 @@ class Player {
     const buffered = video.buffered;
     for (let i = 0; i + 1 < buffered.length; i += 1) {
       if (video.currentTime >= buffered.end(i) - 0.3 && video.currentTime < buffered.start(i + 1)) {
+        HB_ON && dbg("hop gap", { from: video.currentTime, to: buffered.start(i + 1), buffered: hbRanges(buffered) });
         video.currentTime = buffered.start(i + 1) + 0.05;
         return;
       }
@@ -1560,7 +1986,13 @@ class Player {
       if (video.currentTime >= buffered.start(i) - 0.05 && video.currentTime <= buffered.end(i) + 0.05) ahead = buffered.end(i) - video.currentTime;
     }
     if (ahead == null || ahead > 1) return false;
-    return now - this._stall.since >= STALL_WAIT;
+    if (HB_ON && !this._stall.logged) {
+      this._stall.logged = true;
+      dbg("stall near end", { ...hbSnap(video), ahead, left: Math.round(session.end - position) });
+    }
+    const fire = now - this._stall.since >= STALL_WAIT;
+    if (HB_ON && fire) dbg("end stall fires", { ...hbSnap(video), stalledFor: Math.round(now - this._stall.since), left: Math.round(session.end - position) });
+    return fire;
   }
 
   // Seek inside the running session if that part is prepared, else start a new one. The
@@ -1574,11 +2006,13 @@ class Player {
       for (const jump of this._jumps()) if (offset >= jump.from) offset += jump.gap;
       for (let i = 0; i < video.seekable.length; i += 1) {
         if (offset >= video.seekable.start(i) && offset <= video.seekable.end(i) - 0.5) {
+          HB_ON && dbg("seek in session", { time: new Date(time).toISOString(), offset: Number(offset.toFixed(2)), seekable: hbRanges(video.seekable) });
           video.currentTime = offset;
           return;
         }
       }
     }
+    HB_ON && dbg("seek new session", { time: new Date(time).toISOString(), level: this.level });
     await this._play(time, this.level || "original");
   }
 
@@ -1846,6 +2280,7 @@ class Viewer {
     this._zoomable(root.querySelector(".stage"));
     this.player = new Player(this);
     this.timeline = new Timeline(root.querySelector(".timeline"), (date) => this.seek(date));
+    if (HB_ON) this._hbHud = hbHud(this);
     // A click on the round badge of an event plays that event (or the recording around it).
     this.timeline.onEvent = (ev) => this._jumpTo(ev, this.player.position ?? Date.now());
     // Events of a clip count as seen once it has actually played for a second: not while it is
@@ -2384,6 +2819,7 @@ class Viewer {
   _markRead(events) {
     const camera = this.camera;
     if (!camera || !events.length) return;
+    HB_ON && dbg("mark read", { count: events.length, view: this.view, at: events.map((ev) => ev.iso).slice(0, 5) });
     for (const ev of events) ev.read = true;
     this.timeline.draw();
     this._unreadBar();
@@ -2534,6 +2970,7 @@ class Viewer {
     const box = this.root.querySelector(".clips");
     if (index !== this._activeClip || force) {
       this._activeClip = index;
+      HB_ON && dbg("clip active", { index, start: this._clips[index] ? new Date(this._clips[index].start).toISOString() : null, end: this._clips[index] ? new Date(this._clips[index].end).toISOString() : null });
       box.querySelector(".clip-card.active")?.classList.remove("active");
       box.querySelector(`.clip-card[data-index="${index}"]`)?.classList.add("active");
     }
@@ -2599,6 +3036,7 @@ class Viewer {
     // reports live time or the previous session meanwhile. This has to be set before the live
     // picture is stopped: until then the live time moved the view to now.
     const target = { time, done: false };
+    HB_ON && dbg("seek", { requested: new Date(requested).toISOString(), time: new Date(time).toISOString(), view: this.view, mode: this.mode });
     this._target = target;
     this.timeline.playhead = time;
     // A moment out of sight is shown at once, so the view moves once and not twice.
@@ -2658,6 +3096,7 @@ class Viewer {
         then: target == null || target >= session.end - 500 ? "give up" : `restart at ${new Date(target).toISOString()}`,
       }),
     );
+    HB_ON && dbg("decode stop", { ...hbSnap(this.video), error: error ? `${error.code} ${error.message || ""}`.trim() : "stuck", step: level + 1, of: DECODE_SKIPS.length, target: target == null ? null : new Date(target).toISOString(), giveUp: target == null || target >= session.end - 500 });
     const notice = (text) => {
       this.showMessage(text);
       setTimeout(() => {
@@ -2703,6 +3142,7 @@ class Viewer {
       stuck,
     };
     const session = this.player.session;
+    HB_ON && dbg("onEnded", { ...ended, ...hbSnap(video), session: [new Date(session.start).toISOString(), new Date(session.end).toISOString()] });
     // Also in Home Assistant's debug log, next to how the file was read.
     const report = (then) => {
       console.info(
@@ -2802,6 +3242,7 @@ class Viewer {
           break;
         }
         const previous = this._stepTarget("prev", position);
+        HB_ON && dbg("prev", { from: new Date(position).toISOString(), to: previous != null ? new Date(previous).toISOString() : null });
         if (previous != null) this.seek(new Date(previous));
         break;
       }
@@ -2812,6 +3253,7 @@ class Viewer {
           break;
         }
         const following = this._stepTarget("next", position);
+        HB_ON && dbg("next", { from: new Date(position).toISOString(), to: following != null ? new Date(following).toISOString() : null });
         if (following != null) this.seek(new Date(following));
         break;
       }
@@ -3001,12 +3443,14 @@ class Viewer {
     if (!this.timeline.followPlayhead && this.timeline.span < DAY && performance.now() - this.timeline.touched > FOLLOW_RESUME) {
       this.timeline.followPlayhead = true;
     }
+    HB_ON && this._hbHud?.update();
     if (this.view === "clips") this._markClip(this.player.position ?? this.timeline.playhead);
     const target = this._target;
     // Reading the position also sets the player's base, which a pending seek waits for.
     // Without this read, a seek from a timeline click never finished and the playhead stuck.
     const position = this.player.position;
     if (this.mode === "playback" && this.player.session) this.player.hopGap();
+    HB_ON && this.player.hbTick(position);
     if (this.player.decodeProblem()) this.onDecodeError(this.video.error);
     if (target && (!target.done || this.player.base == null || this.video.seeking)) {
       this.timeline.playhead = target.time;
@@ -3029,10 +3473,12 @@ class Viewer {
       // at the moment jumped to.
       if (this.mode === "playback" && this.player.session && !this.video.paused && this.video.readyState >= 3) this._playedThrough(position);
       if (this.mode === "playback" && this.player.session && position >= this.player.session.end - 500 && !this.video.paused) {
+        HB_ON && dbg("clock reached recording end", { position, end: this.player.session.end, ...hbSnap(this.video) });
         this.video.pause();
         this.onEnded();
       } else if (this.mode === "playback" && this.player.session && this.player.endStall(position)) {
         // The video is stuck at the end of the recording: go on as if it had ended.
+        HB_ON && dbg("end stall: going on", { position, end: this.player.session.end });
         this.video.pause();
         this.onEnded();
       }
